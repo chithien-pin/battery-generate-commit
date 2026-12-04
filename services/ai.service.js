@@ -13,12 +13,13 @@ const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const GROQ_MODEL_CHAIN = [
   // Compound has a much smaller per-request body limit than its 70K TPM cap.
   { id: 'groq/compound', maxTotalTokens: 2800 },
-  // Free-tier OSS/Qwen models share an ~8K TPM per-request cap. Stay under it
-  // with a conservative estimate (code diffs tokenize denser than prose).
-  { id: 'openai/gpt-oss-20b', maxTotalTokens: 5500, reasoningEffort: 'low', maxCompletionTokens: 200 },
-  { id: 'openai/gpt-oss-120b', maxTotalTokens: 5500, reasoningEffort: 'low', maxCompletionTokens: 200 },
-  { id: 'qwen/qwen3.6-27b', maxTotalTokens: 5500 },
-  { id: 'qwen/qwen3.8-27b', maxTotalTokens: 5500 },
+  // On-demand TPM for these models is 8,000, and one request has to fit inside
+  // that cap. Groq rejects anything over it as "Request too large" (HTTP 429).
+  // 6,000 leaves room for tokenizer variance and the prompt template.
+  { id: 'openai/gpt-oss-20b', maxTotalTokens: 6000, reasoningEffort: 'low', maxCompletionTokens: 200 },
+  { id: 'openai/gpt-oss-120b', maxTotalTokens: 6000, reasoningEffort: 'low', maxCompletionTokens: 200 },
+  { id: 'qwen/qwen3.6-27b', maxTotalTokens: 6000 },
+  { id: 'qwen/qwen3.8-27b', maxTotalTokens: 6000 },
 ];
 
 // Gemini API constants
@@ -33,8 +34,11 @@ const OPENAI_MODEL = 'gpt-4o-mini'; // Fast and cost-effective
 const ANTHROPIC_API_URL = 'https://api.anthropic.com/v1/messages';
 const ANTHROPIC_MODEL = 'claude-3-5-haiku-20241022'; // Fast and cost-effective
 
-// Rough estimate: ~3 characters per token for code diffs (code is denser than prose)
-const CHARS_PER_TOKEN = 3;
+// Groq's tokenizer counts code diffs at about 2 characters per token.
+// A 26,000-character truncation budgeted as 6,500 tokens (at 4 chars/token)
+// was rejected as 13,262 tokens — right at 2 chars/token. Prose estimates
+// (3–4 chars/token) send roughly twice the payload Groq will accept.
+const CHARS_PER_TOKEN = 2;
 // Starting budget for a single request. groq/compound allows 70K TPM on the free
 // plan, but the limit varies per organization, so this is only an opening bid:
 // the real limit is read from the API's rate-limit headers and applied on retry.
@@ -163,7 +167,7 @@ function parseTokenLimit(response, errorData) {
     return header;
   }
   
-  const match = /limit[:\s]+([\d,]+)/i.exec(errorData?.error?.message || '');
+  const match = /limit[:\s]+([\d,]+)/i.exec(groqErrorText(errorData));
   if (match) {
     const reported = Number(match[1].replace(/,/g, ''));
     if (Number.isFinite(reported) && reported > 0) {
@@ -181,9 +185,16 @@ function parseTokenLimit(response, errorData) {
  * @param {Object} errorData - Parsed error body
  * @returns {boolean}
  */
+function groqErrorText(errorData) {
+  if (!errorData) return '';
+  if (typeof errorData.error === 'string') return errorData.error;
+  return errorData.error?.message || errorData.message || '';
+}
+
 function isGroqRequestTooLargeError(errorData) {
-  const message = (errorData?.error?.message || '').toLowerCase();
+  const message = groqErrorText(errorData).toLowerCase();
   return message.includes('request too large') ||
+         message.includes('reduce your message size') ||
          (message.includes('requested') && message.includes('limit') && message.includes('tpm'));
 }
 
@@ -193,7 +204,7 @@ function isGroqRequestTooLargeError(errorData) {
  * @returns {number|null}
  */
 function parseRequestedTokens(errorData) {
-  const match = /Requested\s+([\d,]+)/i.exec(errorData?.error?.message || '');
+  const match = /Requested\s+([\d,]+)/i.exec(groqErrorText(errorData));
   if (!match) {
     return null;
   }
@@ -389,12 +400,15 @@ async function generateCommitMessageWithGroq(diff, config) {
     
     for (let attempt = 0; ; attempt++) {
       const diffBudget = diffBudgetFor(budget);
-      if (estimatedTokens > diffBudget) {
-        console.warn(`⚠️  Diff is large (estimated ${estimatedTokens} tokens). Truncating to ~${diffBudget} tokens to fit API limits...`);
-      }
-      
       const prompt = buildPrompt(diff, budget);
       const totalPromptTokens = estimateTokens(prompt);
+      
+      if (attempt === 0 && estimatedTokens > diffBudget) {
+        console.warn(
+          `⚠️  Diff is large (estimated ${estimatedTokens} tokens). ` +
+          `Sending about ${totalPromptTokens} tokens to fit API limits...`
+        );
+      }
       
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 30000);
@@ -425,7 +439,7 @@ async function generateCommitMessageWithGroq(diff, config) {
       
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
-        const errorMessage = errorData.error?.message || 'Unknown error';
+        const errorMessage = groqErrorText(errorData) || 'Unknown error';
         
         // "Request too large" arrives as 429 but is a size problem, not RPM.
         // Shrink the prompt against the Limit/Requested figures and retry.
